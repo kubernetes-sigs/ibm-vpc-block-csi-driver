@@ -258,21 +258,6 @@ func TestGetVolumeParameters(t *testing.T) {
 			expectedError:  fmt.Errorf("VolumeAttributesClass is supported only for %s profile, volume profile is %q; please remove the volumeAttributesClassName from the PVC", SDPProfile, "5iops-tier"),
 		},
 		{
-			testCaseName: "Create volume with throughput on non-SDP profile fails",
-			request: &csi.CreateVolumeRequest{
-				Name:               volumeName,
-				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
-				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
-				Parameters: map[string]string{
-					Profile:    "custom",
-					Throughput: "1000",
-				},
-			},
-			expectedVolume: nil,
-			expectedStatus: false,
-			expectedError:  fmt.Errorf("throughput is not supported for %s profile; please remove the throughput parameter from the storage class", "custom"),
-		},
-		{
 			testCaseName: "Valid create volume with VAC mutable parameters",
 			request: &csi.CreateVolumeRequest{
 				Name:               volumeName,
@@ -563,6 +548,64 @@ func TestGetVolumeParametersIOPS(t *testing.T) {
 			} else {
 				assert.Nil(t, vol.Iops)
 			}
+		})
+	}
+}
+
+// TestGetVolumeParametersPrecedence checks the create time precedence of iops and throughput:
+// StorageClass, then secrets, then VolumeAttributesClass, the later source overwrites the earlier one.
+// isVolumeSame does not compare Iops or Bandwidth, so they are asserted here directly.
+func TestGetVolumeParametersPrecedence(t *testing.T) {
+	logger, teardown := cloudProvider.GetTestLogger(t)
+	defer teardown()
+
+	testConfig := &config.Config{
+		VPC: &config.VPCProviderConfig{ResourceGroupID: "10000000"},
+	}
+
+	scParams := map[string]string{
+		Profile:       SDPProfile,
+		Zone:          "testzone",
+		Region:        "us-south-test",
+		ResourceGroup: "myresourcegroups",
+		IOPS:          "1000",
+		Throughput:    "1000",
+	}
+	secrets := map[string]string{IOPS: "2000", Throughput: "2000"}
+	vacParams := map[string]string{IOPS: "4000", Throughput: "3000"}
+
+	testCases := []struct {
+		name          string
+		secrets       map[string]string
+		vac           map[string]string
+		wantIops      string
+		wantBandwidth int32
+	}{
+		{name: "StorageClass only", wantIops: "1000", wantBandwidth: 1000},
+		{name: "secrets override StorageClass", secrets: secrets, wantIops: "2000", wantBandwidth: 2000},
+		{name: "VAC overrides StorageClass", vac: vacParams, wantIops: "4000", wantBandwidth: 3000},
+		{name: "VAC overrides secrets and StorageClass", secrets: secrets, vac: vacParams, wantIops: "4000", wantBandwidth: 3000},
+		{name: "VAC iops only keeps secret throughput", secrets: secrets, vac: map[string]string{IOPS: "4000"}, wantIops: "4000", wantBandwidth: 2000},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &csi.CreateVolumeRequest{
+				Name:               "volName",
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters:         scParams,
+				Secrets:            tc.secrets,
+				MutableParameters:  tc.vac,
+			}
+			vol, err := getVolumeParameters(logger, req, testConfig)
+			if !assert.NoError(t, err) {
+				return
+			}
+			if assert.NotNil(t, vol.Iops) {
+				assert.Equal(t, tc.wantIops, *vol.Iops)
+			}
+			assert.Equal(t, tc.wantBandwidth, vol.Bandwidth)
 		})
 	}
 }

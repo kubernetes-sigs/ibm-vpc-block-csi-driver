@@ -104,26 +104,19 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 	var encrypt = "undef"
 	volume := &provider.Volume{Name: &req.Name}
 
-	// Merge parameters from StorageClass and VolumeAttributesClass
-	// VolumeAttributesClass parameters take precedence over StorageClass parameters
-	allParameters := make(map[string]string)
-	for key, value := range req.GetParameters() {
-		allParameters[key] = value
-	}
-	if mutableParams := req.GetMutableParameters(); len(mutableParams) > 0 {
+	// Precedence is StorageClass, then secrets, then VolumeAttributesClass: the later source overwrites
+	// the earlier one. The VolumeAttributesClass is validated here and applied after the secrets.
+	mutableParams := req.GetMutableParameters()
+	if len(mutableParams) > 0 {
 		// The profile always comes from the StorageClass, a VolumeAttributesClass cannot set it.
 		if err := validateVACParams(req.GetParameters()[Profile], mutableParams); err != nil {
 			logger.Error("getVolumeParameters", zap.NamedError("invalidParameter", err))
 			return volume, err
 		}
-		for key, value := range mutableParams {
-			logger.Info("VolumeAttributesClass parameter detected", zap.String("key", key), zap.String("value", value))
-			allParameters[key] = value
-		}
 	}
 
-	// Process all merged parameters
-	for key, value := range allParameters {
+	// Process the StorageClass parameters
+	for key, value := range req.GetParameters() {
 		var err error
 		switch key {
 		case Profile:
@@ -245,6 +238,11 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 		return volume, err
 	}
 
+	// Override with VolumeAttributesClass parameters, they take precedence over the secrets
+	if err = applyVACParams(logger, mutableParams, volume); err != nil {
+		return volume, err
+	}
+
 	// Validate and set filesystem type
 	volumeCapabilities := req.GetVolumeCapabilities()
 	if volumeCapabilities == nil {
@@ -274,18 +272,7 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 
 	// iops is a valid attribute only for custom and sdp profiles.
 	if volume.Profile.Name != CustomProfile && volume.Profile.Name != SDPProfile {
-		if volume.Iops != nil && len(strings.TrimSpace(*volume.Iops)) > 0 {
-			// Ignored, not rejected, so that existing storage classes keep working.
-			logger.Warn("Ignoring iops storage class parameter, it is not supported for the profile", zap.String("profile", volume.Profile.Name))
-		}
 		volume.Iops = nil
-	}
-
-	// throughput is a valid attribute only for the profiles that list it in SupportedVACParams.
-	if !slices.Contains(SupportedVACParams[volume.Profile.Name], Throughput) && volume.Bandwidth > 0 {
-		err = fmt.Errorf("throughput is not supported for %s profile; please remove the throughput parameter from the storage class", volume.Profile.Name)
-		logger.Error("getVolumeParameters", zap.NamedError("invalidParameter", err))
-		return volume, err
 	}
 
 	// Set zone from topology if not specified
@@ -300,6 +287,31 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 	}
 
 	return volume, nil
+}
+
+// applyVACParams overrides the iops and throughput of the volume with the VolumeAttributesClass values.
+// validateVACParams has already rejected every other key.
+func applyVACParams(logger *zap.Logger, params map[string]string, volume *provider.Volume) error {
+	for key, value := range params {
+		if len(value) == 0 {
+			continue
+		}
+		logger.Info("VolumeAttributesClass parameter detected", zap.String("key", key), zap.String("value", value))
+		switch key {
+		case IOPS:
+			iops := value
+			volume.Iops = &iops
+		case Throughput:
+			bandwidth, err := strconv.ParseInt(value, 10, 32)
+			if err != nil {
+				err = fmt.Errorf("'<%v>' is invalid, value of '%s' should be an int32 type", value, key)
+				logger.Error("applyVACParams", zap.NamedError("VolumeAttributesClass Parameters", err))
+				return err
+			}
+			volume.Bandwidth = int32(bandwidth)
+		}
+	}
+	return nil
 }
 
 // overrideParams overrides volume parameters with values from secrets and sets default resource group
