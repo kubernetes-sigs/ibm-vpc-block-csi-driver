@@ -713,5 +713,50 @@ func (csiCS *CSIControllerServer) ControllerGetVolume(ctx context.Context, req *
 // ControllerModifyVolume ...
 func (csiCS *CSIControllerServer) ControllerModifyVolume(ctx context.Context, req *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
 	ctxLogger, requestID := utils.GetContextLogger(ctx, false)
-	return nil, commonError.GetCSIError(ctxLogger, commonError.MethodUnimplemented, requestID, nil, "ControllerModifyVolume")
+	ctx = context.WithValue(ctx, provider.RequestID, requestID)
+	defer metrics.UpdateDurationFromStart(ctxLogger, "CSIModifyVolume", time.Now())
+	ctxLogger.Info("CSIControllerServer-ControllerModifyVolume",
+		zap.Reflect("RequestID", requestID),
+		zap.String("VolumeID", req.GetVolumeId()),
+	)
+
+	volumeID := req.GetVolumeId()
+	if len(volumeID) == 0 {
+		return nil, commonError.GetCSIError(ctxLogger, commonError.EmptyVolumeID, requestID, nil)
+	}
+
+	session, err := csiCS.CSIProvider.GetProviderSession(ctx, ctxLogger)
+	if err != nil {
+		return nil, commonError.GetCSIError(ctxLogger, commonError.FailedPrecondition, requestID, err)
+	}
+
+	// The profile of the volume decides whether a VolumeAttributesClass is supported and which
+	// parameters it may contain.
+	existingVol, err := session.GetVolume(volumeID)
+	if err != nil {
+		return nil, commonError.GetCSIBackendError(ctxLogger, requestID, err)
+	}
+	profileName := ""
+	if existingVol != nil && existingVol.Profile != nil {
+		profileName = existingVol.Profile.Name
+	}
+
+	// Validate and parse the VolumeAttributesClass parameters before calling ModifyVolume.
+	modifyReq, err := getModifyVolumeParameters(ctxLogger, volumeID, profileName, req.GetMutableParameters())
+	if err != nil {
+		return nil, commonError.GetCSIError(ctxLogger, commonError.InvalidParameters, requestID, err)
+	}
+
+	ctxLogger.Info("ModifyVolume Request",
+		zap.String("VolumeID", modifyReq.VolumeID),
+		zap.Int64("IOPS", modifyReq.Iops),
+		zap.Int32("Bandwidth", modifyReq.Bandwidth),
+	)
+
+	_, err = session.ModifyVolume(*modifyReq)
+	if err != nil {
+		return nil, commonError.GetCSIBackendError(ctxLogger, requestID, err)
+	}
+
+	return &csi.ControllerModifyVolumeResponse{}, nil
 }

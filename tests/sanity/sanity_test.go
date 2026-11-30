@@ -35,7 +35,7 @@ import (
 	"github.com/IBM/ibmcloud-volume-interface/lib/provider"
 	providerError "github.com/IBM/ibmcloud-volume-interface/lib/utils"
 	"github.com/google/uuid"
-	sanity "github.com/kubernetes-csi/csi-test/v4/pkg/sanity"
+	sanity "github.com/kubernetes-csi/csi-test/v5/pkg/sanity"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -80,8 +80,6 @@ func TestSanity(t *testing.T) {
 	}
 	skipTests := strings.Join([]string{
 		"NodeExpandVolume.*should work if node-expand is called after node-publish",
-		//	"NodeExpandVolume.*should fail when volume is not found",
-		//	"ListSnapshots.*should return snapshots that match the specified source volume id",
 	}, "|")
 
 	// Create a fake CSI driver
@@ -107,21 +105,29 @@ func TestSanity(t *testing.T) {
 	err = flag.Set("ginkgo.skip", skipTests)
 
 	// Run sanity test
-	config := sanity.TestConfig{
-		TargetPath:               TargetPath,
-		StagingPath:              StagePath,
-		Address:                  CSIEndpoint,
-		DialOptions:              []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
-		IDGen:                    &providerIDGenerator{},
-		TestVolumeAccessType:     "mount",
-		TestVolumeParametersFile: os.Getenv("SANITY_PARAMS_FILE"),
-		TestVolumeSize:           10737418240, // i.e 10 GB
-		CreateTargetDir: func(targetPath string) (string, error) {
-			return targetPath, createTargetDir(targetPath)
-		},
-		CreateStagingDir: func(stagePath string) (string, error) {
-			return stagePath, createTargetDir(stagePath)
-		},
+	config := sanity.NewTestConfig()
+	config.TargetPath = TargetPath
+	config.StagingPath = StagePath
+	config.Address = CSIEndpoint
+	config.DialOptions = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	config.IDGen = &providerIDGenerator{}
+	config.TestVolumeParametersFile = os.Getenv("SANITY_PARAMS_FILE")
+	config.TestVolumeParameters = map[string]string{"profile": "custom", "zone": "testzone"}
+	config.TestVolumeSize = 10737418240 // i.e 10 GB
+	// VolumeAttributesClass parameters can be selected with SANITY_MUTABLE_PARAMS_FILE.
+	// Defaults to iops 3000.
+	if mutableParamsFile := os.Getenv("SANITY_MUTABLE_PARAMS_FILE"); mutableParamsFile != "" {
+		config.TestVolumeMutableParametersFile = mutableParamsFile
+	} else {
+		config.TestVolumeMutableParameters = map[string]string{"iops": "3000"}
+	}
+	config.CreateTargetDir = func(targetPath string) (string, error) {
+		targetPath = path.Join(TempDir, targetPath)
+		return targetPath, createTargetDir(targetPath)
+	}
+	config.CreateStagingDir = func(stagePath string) (string, error) {
+		stagePath = path.Join(TempDir, stagePath)
+		return stagePath, createTargetDir(stagePath)
 	}
 	sanity.Test(t, config)
 }
@@ -316,6 +322,9 @@ func (c *fakeProviderSession) CreateVolume(volumeRequest provider.Volume) (*prov
 			Region:   volumeRequest.Region,
 			Capacity: volumeRequest.Capacity,
 			Snapshot: provider.Snapshot{SnapshotID: volumeRequest.SnapshotID},
+			VPCVolume: provider.VPCVolume{
+				Profile: volumeRequest.Profile,
+			},
 		},
 	}
 
@@ -367,6 +376,27 @@ func (c *fakeProviderSession) ExpandVolume(expandVolumeRequest provider.ExpandVo
 		}
 	}
 	return -1, errors.New("no volume found")
+}
+
+// ModifyVolume modifies volume performance
+func (c *fakeProviderSession) ModifyVolume(modifyVolumeRequest provider.ModifyVolumeRequest) (*provider.ModifyVolumeResponse, error) {
+	if len(modifyVolumeRequest.VolumeID) == 0 {
+		return nil, errors.New("no Volume id passed")
+	}
+	for _, f := range c.volumes {
+		if f.VolumeID == modifyVolumeRequest.VolumeID {
+			return &provider.ModifyVolumeResponse{
+				VolumeID:          modifyVolumeRequest.VolumeID,
+				VolumePerformance: modifyVolumeRequest.VolumePerformance,
+			}, nil
+		}
+	}
+	errorMsg := providerError.Message{
+		Code:        "StorageFindFailedWithVolumeID",
+		Description: "Volume not found by volume ID",
+		Type:        providerError.EntityNotFound,
+	}
+	return nil, errorMsg
 }
 
 // Get the volume by using ID  //
@@ -512,7 +542,8 @@ func (c *fakeProviderSession) CreateSnapshot(sourceVolumeID string, snapshotPara
 		Snapshot: &provider.Snapshot{
 			VolumeID:             sourceVolumeID,
 			SnapshotID:           snapshotID,
-			ReadyToUse:           false,
+			SnapshotCRN:          snapshotID,
+			ReadyToUse:           true,
 			SnapshotSize:         1,
 			SnapshotCreationTime: time.Now(),
 		},
@@ -553,14 +584,15 @@ func (c *fakeProviderSession) ListSnapshots(maxResults int, nextToken string, ta
 			snapshots = append(snapshots, fakeSnapshot.Snapshot)
 		}
 	}
-	if maxResults > 0 {
+	if maxResults > 0 && maxResults < len(snapshots) {
 		retToken = "token-" + uuid.NewString()
 		c.tokens[retToken] = maxResults
 		snapshots = snapshots[0:maxResults]
-		fmt.Printf("%v\n", snapshots)
 	}
 	if len(nextToken) != 0 {
-		snapshots = snapshots[c.tokens[nextToken]:]
+		if offset, ok := c.tokens[nextToken]; ok && offset < len(snapshots) {
+			snapshots = snapshots[offset:]
+		}
 	}
 	return &provider.SnapshotList{
 		Snapshots: snapshots,
@@ -585,12 +617,7 @@ func (c *fakeProviderSession) GetSnapshotByName(snapshotName string, _ ...string
 		}
 	}
 	if len(snapshots) == 0 {
-		errorMsg := providerError.Message{
-			Code:        "StorageFindFailedWithSnapshotName",
-			Description: "Snapshot not found by name",
-			Type:        providerError.RetrivalFailed,
-		}
-		return nil, errorMsg
+		return nil, nil
 	}
 
 	return snapshots[0].Snapshot, nil

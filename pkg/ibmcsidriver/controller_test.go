@@ -943,6 +943,7 @@ func TestControllerGetCapabilities(t *testing.T) {
 					{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT}}},
 					{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_LIST_SNAPSHOTS}}},
 					{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_EXPAND_VOLUME}}},
+					{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_MODIFY_VOLUME}}},
 					// &csi.ControllerServiceCapability{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_PUBLISH_READONLY}}},
 				},
 			},
@@ -1643,13 +1644,324 @@ func TestControllerGetVolume(t *testing.T) {
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
 }
 
+func profileVolume(id, profile string) *provider.Volume {
+	return &provider.Volume{
+		VolumeID:  id,
+		VPCVolume: provider.VPCVolume{Profile: &provider.Profile{Name: profile}},
+	}
+}
+
+func sdpVolume(id string) *provider.Volume {
+	return profileVolume(id, SDPProfile)
+}
+
 func TestControllerModifyVolume(t *testing.T) {
-	// Setup new driver each time so no interference
-	icDriver := initIBMCSIDriver(t)
+	testCases := []struct {
+		name              string
+		req               *csi.ControllerModifyVolumeRequest
+		libVolumeResponse *provider.Volume
+		libVolumeErr      error
+		libUpdateErr      error
+		expErrCode        codes.Code
+		// expModifyReq is the request ModifyVolume is expected to receive.
+		expModifyReq *provider.ModifyVolumeRequest
+		// expNoModifyCall asserts that ModifyVolume is never called.
+		expNoModifyCall bool
+	}{
+		{
+			name:       "Empty VolumeID returns InvalidArgument error",
+			req:        &csi.ControllerModifyVolumeRequest{},
+			expErrCode: codes.InvalidArgument,
+		},
+		{
+			name: "Non-numeric IOPS param returns InvalidArgument",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "not-a-number"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "Non-numeric throughput param returns InvalidArgument",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{Throughput: "not-a-number"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "Bandwidth param rejected as invalid argument",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{"bandwidth": "2000"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "Unrecognized params returns InvalidArgument",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{"unknown-key": "value"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "Valid IOPS modification on sdp succeeds",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "test-vol-id",
+				VolumePerformance: provider.VolumePerformance{Iops: 3000},
+			},
+		},
+		{
+			name: "Valid throughput modification on sdp succeeds",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{Throughput: "500"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "test-vol-id",
+				VolumePerformance: provider.VolumePerformance{Bandwidth: 500},
+			},
+		},
+		{
+			name: "Backend ModifyVolume error returns InvalidArgument error",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeResponse: sdpVolume("test-vol-id"),
+			libUpdateErr:      errors.New("backend error"),
+			expErrCode:        codes.InvalidArgument,
+		},
+		{
+			name: "GetVolume error is mapped through the backend error and ModifyVolume is not called",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeErr:    errors.New("backend error"),
+			expErrCode:      codes.InvalidArgument,
+			expNoModifyCall: true,
+		},
+		{
+			name: "Volume not returned by GetVolume is rejected",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			expErrCode:      codes.InvalidArgument,
+			expNoModifyCall: true,
+		},
+		{
+			name: "Volume without a profile is rejected",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "test-vol-id",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeResponse: &provider.Volume{VolumeID: "test-vol-id"},
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		// VAC scenario A — iops=6000 on sdp profile
+		{
+			name: "VAC high iops: ControllerModifyVolume sets iops=6000 on sdp profile",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{IOPS: "6000"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Iops: 6000},
+			},
+		},
+		// VAC scenario B — decrease iops
+		{
+			name: "VAC low iops: ControllerModifyVolume decreases iops to 3000 on sdp profile",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Iops: 3000},
+			},
+		},
+		// VAC scenario C — increase throughput
+		{
+			name: "VAC high throughput: ControllerModifyVolume sets throughput=8192 on sdp profile",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{Throughput: "8192"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Bandwidth: 8192},
+			},
+		},
+		// VAC scenario D — decrease throughput
+		{
+			name: "VAC low throughput: ControllerModifyVolume decreases throughput to 1024 on sdp profile",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{Throughput: "1024"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Bandwidth: 1024},
+			},
+		},
+		// VAC scenario E — the same VAC applied again (idempotent re-apply)
+		{
+			name: "VAC re-apply: ControllerModifyVolume with the same values succeeds again",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{IOPS: "6000"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Iops: 6000},
+			},
+		},
+		// VAC scenario F — iops and throughput together
+		{
+			name: "VAC combined: ControllerModifyVolume sets iops=6000 and throughput=8192 on sdp profile",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{IOPS: "6000", Throughput: "8192"},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.OK,
+			expModifyReq: &provider.ModifyVolumeRequest{
+				VolumeID:          "r134-vol-sdp-001",
+				VolumePerformance: provider.VolumePerformance{Iops: 6000, Bandwidth: 8192},
+			},
+		},
+		// VAC with empty mutable parameters — rejected, driver does not call ModifyVolume
+		{
+			name: "VAC empty mutable parameters: returns InvalidArgument and no API call made",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-sdp-001",
+				MutableParameters: map[string]string{},
+			},
+			libVolumeResponse: sdpVolume("r134-vol-sdp-001"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		// VAC is supported only for the sdp profile. Volumes of any other profile are rejected
+		// by the driver before ModifyVolume is called.
+		{
+			name: "VAC on custom profile volume (iops) is rejected before ModifyVolume",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-custom-001",
+				MutableParameters: map[string]string{IOPS: "6000"},
+			},
+			libVolumeResponse: profileVolume("r134-vol-custom-001", CustomProfile),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "VAC on custom profile volume (throughput) is rejected before ModifyVolume",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-custom-001",
+				MutableParameters: map[string]string{Throughput: "4096"},
+			},
+			libVolumeResponse: profileVolume("r134-vol-custom-001", CustomProfile),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "VAC on 5iops-tier volume is rejected before ModifyVolume",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-5iops-001",
+				MutableParameters: map[string]string{IOPS: "3000"},
+			},
+			libVolumeResponse: profileVolume("r134-vol-5iops-001", "5iops-tier"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "VAC on 10iops-tier volume is rejected before ModifyVolume",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-10iops-001",
+				MutableParameters: map[string]string{Throughput: "4096"},
+			},
+			libVolumeResponse: profileVolume("r134-vol-10iops-001", "10iops-tier"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+		{
+			name: "VAC on general-purpose volume is rejected before ModifyVolume",
+			req: &csi.ControllerModifyVolumeRequest{
+				VolumeId:          "r134-vol-gp-001",
+				MutableParameters: map[string]string{IOPS: "1000"},
+			},
+			libVolumeResponse: profileVolume("r134-vol-gp-001", "general-purpose"),
+			expErrCode:        codes.InvalidArgument,
+			expNoModifyCall:   true,
+		},
+	}
 
-	resp, err := icDriver.cs.ControllerModifyVolume(context.Background(), &csi.ControllerModifyVolumeRequest{})
+	logger, teardown := cloudProvider.GetTestLogger(t)
+	defer teardown()
 
-	assert.Nil(t, resp)
-	assert.NotNil(t, err)
-	assert.Equal(t, codes.Unimplemented, status.Code(err))
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			icDriver := initIBMCSIDriver(t)
+
+			fakeSession, err := icDriver.cs.CSIProvider.GetProviderSession(context.Background(), logger)
+			assert.Nil(t, err)
+			fakeStructSession, ok := fakeSession.(*fake.FakeSession)
+			assert.True(t, ok)
+			fakeStructSession.GetVolumeReturns(tc.libVolumeResponse, tc.libVolumeErr)
+			if tc.libUpdateErr != nil {
+				fakeStructSession.ModifyVolumeReturns(nil, tc.libUpdateErr)
+			}
+
+			_, err = icDriver.cs.ControllerModifyVolume(context.Background(), tc.req)
+			if tc.expErrCode != codes.OK {
+				assert.NotNil(t, err)
+				serverError, ok := status.FromError(err)
+				assert.True(t, ok)
+				if serverError.Code() != tc.expErrCode {
+					t.Fatalf("Expected error code -> %v, Actual error code: %v. err: %v", tc.expErrCode, serverError.Code(), err)
+				}
+			} else {
+				assert.Nil(t, err)
+			}
+
+			if tc.expNoModifyCall {
+				assert.Equal(t, 0, fakeStructSession.ModifyVolumeCallCount())
+			}
+			if tc.expModifyReq != nil {
+				assert.Equal(t, 1, fakeStructSession.ModifyVolumeCallCount())
+				assert.Equal(t, *tc.expModifyReq, fakeStructSession.ModifyVolumeArgsForCall(0))
+			}
+		})
+	}
 }

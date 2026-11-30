@@ -138,3 +138,9 @@ var SupportedFS = []string{"ext2", "ext3", "ext4", "xfs"}
 
 // SupportedProfile the supported profile names
 var SupportedProfile = []string{"custom", "general-purpose", "5iops-tier", "10iops-tier", "sdp"}
+
+// SupportedVACParams maps every profile that supports a VolumeAttributesClass to the parameters
+// allowed in that VolumeAttributesClass. A profile that is not a key does not support one.
+var SupportedVACParams = map[string][]string{
+	SDPProfile: {IOPS, Throughput},
+}

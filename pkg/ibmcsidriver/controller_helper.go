@@ -19,7 +19,9 @@ package ibmcsidriver
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -102,7 +104,18 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 	var encrypt = "undef"
 	volume := &provider.Volume{Name: &req.Name}
 
-	// Process storage class parameters
+	// Precedence is StorageClass, then secrets, then VolumeAttributesClass: the later source overwrites
+	// the earlier one. The VolumeAttributesClass is validated here and applied after the secrets.
+	mutableParams := req.GetMutableParameters()
+	if len(mutableParams) > 0 {
+		// The profile always comes from the StorageClass, a VolumeAttributesClass cannot set it.
+		if err := validateVACParams(req.GetParameters()[Profile], mutableParams); err != nil {
+			logger.Error("getVolumeParameters", zap.NamedError("invalidParameter", err))
+			return volume, err
+		}
+	}
+
+	// Process the StorageClass parameters
 	for key, value := range req.GetParameters() {
 		var err error
 		switch key {
@@ -225,6 +238,11 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 		return volume, err
 	}
 
+	// Override with VolumeAttributesClass parameters, they take precedence over the secrets
+	if err = applyVACParams(logger, mutableParams, volume); err != nil {
+		return volume, err
+	}
+
 	// Validate and set filesystem type
 	volumeCapabilities := req.GetVolumeCapabilities()
 	if volumeCapabilities == nil {
@@ -252,8 +270,8 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 		break
 	}
 
-	// Clear IOPS for non-custom/SDP profiles
-	if volume.Profile != nil && volume.Profile.Name != CustomProfile && volume.Profile.Name != SDPProfile {
+	// iops is a valid attribute only for custom and sdp profiles.
+	if volume.Profile.Name != CustomProfile && volume.Profile.Name != SDPProfile {
 		volume.Iops = nil
 	}
 
@@ -269,6 +287,31 @@ func getVolumeParameters(logger *zap.Logger, req *csi.CreateVolumeRequest, confi
 	}
 
 	return volume, nil
+}
+
+// applyVACParams overrides the iops and throughput of the volume with the VolumeAttributesClass values.
+// validateVACParams has already rejected every other key.
+func applyVACParams(logger *zap.Logger, params map[string]string, volume *provider.Volume) error {
+	for key, value := range params {
+		if len(value) == 0 {
+			continue
+		}
+		logger.Info("VolumeAttributesClass parameter detected", zap.String("key", key), zap.String("value", value))
+		switch key {
+		case IOPS:
+			iops := value
+			volume.Iops = &iops
+		case Throughput:
+			bandwidth, err := strconv.ParseInt(value, 10, 32)
+			if err != nil {
+				err = fmt.Errorf("'<%v>' is invalid, value of '%s' should be an int32 type", value, key)
+				logger.Error("applyVACParams", zap.NamedError("VolumeAttributesClass Parameters", err))
+				return err
+			}
+			volume.Bandwidth = int32(bandwidth)
+		}
+	}
+	return nil
 }
 
 // overrideParams overrides volume parameters with values from secrets and sets default resource group
@@ -502,6 +545,70 @@ func createCSISnapshotResponse(snapshot provider.Snapshot) *csi.CreateSnapshotRe
 			ReadyToUse:     snapshot.ReadyToUse,
 		},
 	}
+}
+
+// validateVACParams ensures the profile supports a VolumeAttributesClass and that the
+// VolumeAttributesClass contains only the parameters SupportedVACParams lists for that profile.
+func validateVACParams(profile string, params map[string]string) error {
+	allowed, ok := SupportedVACParams[profile]
+	if !ok {
+		return fmt.Errorf("VolumeAttributesClass is supported only for %s profile, volume profile is %q; please remove the volumeAttributesClassName from the PVC",
+			strings.Join(slices.Sorted(maps.Keys(SupportedVACParams)), ", "), profile)
+	}
+	for key := range params {
+		if !slices.Contains(allowed, key) {
+			return fmt.Errorf("parameter '%s' is not supported in VolumeAttributesClass for %s profile; supported parameters are: %s", key, profile, strings.Join(allowed, ", "))
+		}
+	}
+	return nil
+}
+
+// getModifyVolumeParameters validates the VolumeAttributesClass mutable parameters of a
+// ControllerModifyVolume request against the profile of the volume and builds the provider
+// ModifyVolumeRequest. Iops and throughput values are passed to VPC as they are, and VPC rejects
+// values outside the allowed range of the profile.
+func getModifyVolumeParameters(logger *zap.Logger, volumeID, profile string, params map[string]string) (*provider.ModifyVolumeRequest, error) {
+	// Reject a profile without VolumeAttributesClass support and parameters the profile does not allow.
+	if err := validateVACParams(profile, params); err != nil {
+		logger.Error("getModifyVolumeParameters: unsupported parameter", zap.String("volumeID", volumeID), zap.Error(err))
+		return nil, fmt.Errorf("volume %s: %w", volumeID, err)
+	}
+
+	performance := provider.VolumePerformance{}
+	hasParams := false
+
+	if val, ok := params[IOPS]; ok && strings.TrimSpace(val) != "" {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid value %q for parameter '%s': %w", val, IOPS, err)
+		}
+		if parsed <= 0 {
+			return nil, fmt.Errorf("invalid value %q for parameter '%s': must be greater than 0", val, IOPS)
+		}
+		performance.Iops = parsed
+		hasParams = true
+	}
+
+	if val, ok := params[Throughput]; ok && strings.TrimSpace(val) != "" {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(val), 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("invalid value %q for parameter '%s': %w", val, Throughput, err)
+		}
+		if parsed <= 0 {
+			return nil, fmt.Errorf("invalid value %q for parameter '%s': must be greater than 0", val, Throughput)
+		}
+		performance.Bandwidth = int32(parsed)
+		hasParams = true
+	}
+
+	if !hasParams {
+		return nil, fmt.Errorf("VolumeAttributesClass must contain at least parameter '%s' or '%s' for volume %s", IOPS, Throughput, volumeID)
+	}
+
+	return &provider.ModifyVolumeRequest{
+		VolumeID:          volumeID,
+		VolumePerformance: performance,
+	}, nil
 }
 
 func createControllerPublishVolumeResponse(volumeAttachmentResponse provider.VolumeAttachmentResponse, extraPublishInfo map[string]string) *csi.ControllerPublishVolumeResponse {

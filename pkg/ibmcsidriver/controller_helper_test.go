@@ -19,6 +19,7 @@ package ibmcsidriver
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/IBM/ibm-csi-common/pkg/utils"
@@ -193,7 +194,6 @@ func TestGetVolumeParameters(t *testing.T) {
 					EncryptionKey: "key",
 					ClassVersion:  "",
 					Generation:    "generation",
-					Throughput:    "1000",
 					IOPS:          noIops,
 				},
 			},
@@ -203,14 +203,109 @@ func TestGetVolumeParameters(t *testing.T) {
 					Tags:          []string{createdByIBM},
 					Profile:       &provider.Profile{Name: "general-purpose"},
 					ResourceGroup: &provider.ResourceGroup{ID: "myresourcegroups"},
-					Bandwidth:     1000,
 				},
 				Region: "us-south-test",
-				Iops:   &noIops,
+				Iops:   nil,
 				Az:     "testzone",
 			},
 			expectedStatus: true,
 			expectedError:  nil,
+		},
+		{
+			testCaseName: "Create volume with iops on tier profile ignores iops and succeeds",
+			request: &csi.CreateVolumeRequest{
+				Name:               volumeName,
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters: map[string]string{
+					Profile:       "5iops-tier",
+					Zone:          "testzone",
+					Region:        "us-south-test",
+					ResourceGroup: "myresourcegroups",
+					IOPS:          "3000",
+				},
+			},
+			expectedVolume: &provider.Volume{
+				Name:     &volumeName,
+				Capacity: &volumeSize,
+				VPCVolume: provider.VPCVolume{
+					Tags:          []string{createdByIBM},
+					Profile:       &provider.Profile{Name: "5iops-tier"},
+					ResourceGroup: &provider.ResourceGroup{ID: "myresourcegroups"},
+				},
+				Region: "us-south-test",
+				Iops:   nil,
+				Az:     "testzone",
+			},
+			expectedStatus: true,
+			expectedError:  nil,
+		},
+		{
+			testCaseName: "Create volume with VAC on non-SDP profile fails",
+			request: &csi.CreateVolumeRequest{
+				Name:               volumeName,
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters: map[string]string{
+					Profile: "5iops-tier",
+				},
+				MutableParameters: map[string]string{
+					IOPS: "3000",
+				},
+			},
+			expectedVolume: nil,
+			expectedStatus: false,
+			expectedError:  fmt.Errorf("VolumeAttributesClass is supported only for %s profile, volume profile is %q; please remove the volumeAttributesClassName from the PVC", SDPProfile, "5iops-tier"),
+		},
+		{
+			testCaseName: "Valid create volume with VAC mutable parameters",
+			request: &csi.CreateVolumeRequest{
+				Name:               volumeName,
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters: map[string]string{
+					Profile:       "sdp",
+					Zone:          "testzone",
+					Region:        "us-south-test",
+					ResourceGroup: "myresourcegroups",
+				},
+				MutableParameters: map[string]string{
+					IOPS:       "4000",
+					Throughput: "2000",
+				},
+			},
+			expectedVolume: &provider.Volume{
+				Name:     &volumeName,
+				Capacity: &volumeSize,
+				VPCVolume: provider.VPCVolume{
+					Tags:          []string{createdByIBM},
+					Profile:       &provider.Profile{Name: "sdp"},
+					ResourceGroup: &provider.ResourceGroup{ID: "myresourcegroups"},
+					Bandwidth:     2000,
+				},
+				Region: "us-south-test",
+				Iops:   func() *string { s := "4000"; return &s }(),
+				Az:     "testzone",
+			},
+			expectedStatus: true,
+			expectedError:  nil,
+		},
+		{
+			testCaseName: "Create volume with invalid VAC mutable parameter fails",
+			request: &csi.CreateVolumeRequest{
+				Name:               volumeName,
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters: map[string]string{
+					Profile: "sdp",
+				},
+				MutableParameters: map[string]string{
+					"invalid-param": "value",
+				},
+			},
+			expectedVolume: &provider.Volume{},
+			expectedStatus: true,
+			expectedError:  fmt.Errorf("parameter 'invalid-param' is not supported in VolumeAttributesClass for %s profile; supported parameters are: %s", SDPProfile, strings.Join(SupportedVACParams[SDPProfile], ", ")),
 		},
 		{
 			testCaseName:   "Wrong profile name",
@@ -403,6 +498,114 @@ func TestGetVolumeParameters(t *testing.T) {
 			} else {
 				assert.Equal(t, testcase.expectedStatus, isVolumeSame(testcase.expectedVolume, actualVolume))
 			}
+		})
+	}
+}
+
+// TestGetVolumeParametersIOPS checks the iops storage class parameter per profile.
+// isVolumeSame does not compare Iops, so it is asserted here directly.
+func TestGetVolumeParametersIOPS(t *testing.T) {
+	logger, teardown := cloudProvider.GetTestLogger(t)
+	defer teardown()
+
+	testConfig := &config.Config{
+		VPC: &config.VPCProviderConfig{ResourceGroupID: "10000000"},
+	}
+
+	testCases := []struct {
+		profile  string
+		wantIops bool
+	}{
+		{profile: CustomProfile, wantIops: true},
+		{profile: SDPProfile, wantIops: true},
+		{profile: "general-purpose", wantIops: false},
+		{profile: "5iops-tier", wantIops: false},
+		{profile: "10iops-tier", wantIops: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.profile, func(t *testing.T) {
+			req := &csi.CreateVolumeRequest{
+				Name:               "volName",
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters: map[string]string{
+					Profile:       tc.profile,
+					Zone:          "testzone",
+					Region:        "us-south-test",
+					ResourceGroup: "myresourcegroups",
+					IOPS:          "400",
+				},
+			}
+			vol, err := getVolumeParameters(logger, req, testConfig)
+			if !assert.NoError(t, err) {
+				return
+			}
+			if tc.wantIops {
+				if assert.NotNil(t, vol.Iops) {
+					assert.Equal(t, "400", *vol.Iops)
+				}
+			} else {
+				assert.Nil(t, vol.Iops)
+			}
+		})
+	}
+}
+
+// TestGetVolumeParametersPrecedence checks the create time precedence of iops and throughput:
+// StorageClass, then secrets, then VolumeAttributesClass, the later source overwrites the earlier one.
+// isVolumeSame does not compare Iops or Bandwidth, so they are asserted here directly.
+func TestGetVolumeParametersPrecedence(t *testing.T) {
+	logger, teardown := cloudProvider.GetTestLogger(t)
+	defer teardown()
+
+	testConfig := &config.Config{
+		VPC: &config.VPCProviderConfig{ResourceGroupID: "10000000"},
+	}
+
+	scParams := map[string]string{
+		Profile:       SDPProfile,
+		Zone:          "testzone",
+		Region:        "us-south-test",
+		ResourceGroup: "myresourcegroups",
+		IOPS:          "1000",
+		Throughput:    "1000",
+	}
+	secrets := map[string]string{IOPS: "2000", Throughput: "2000"}
+	vacParams := map[string]string{IOPS: "4000", Throughput: "3000"}
+
+	testCases := []struct {
+		name          string
+		secrets       map[string]string
+		vac           map[string]string
+		wantIops      string
+		wantBandwidth int32
+	}{
+		{name: "StorageClass only", wantIops: "1000", wantBandwidth: 1000},
+		{name: "secrets override StorageClass", secrets: secrets, wantIops: "2000", wantBandwidth: 2000},
+		{name: "VAC overrides StorageClass", vac: vacParams, wantIops: "4000", wantBandwidth: 3000},
+		{name: "VAC overrides secrets and StorageClass", secrets: secrets, vac: vacParams, wantIops: "4000", wantBandwidth: 3000},
+		{name: "VAC iops only keeps secret throughput", secrets: secrets, vac: map[string]string{IOPS: "4000"}, wantIops: "4000", wantBandwidth: 2000},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &csi.CreateVolumeRequest{
+				Name:               "volName",
+				CapacityRange:      &csi.CapacityRange{RequiredBytes: 11811160064, LimitBytes: utils.MinimumVolumeSizeInBytes + utils.MinimumVolumeSizeInBytes},
+				VolumeCapabilities: []*csi.VolumeCapability{{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}},
+				Parameters:         scParams,
+				Secrets:            tc.secrets,
+				MutableParameters:  tc.vac,
+			}
+			vol, err := getVolumeParameters(logger, req, testConfig)
+			if !assert.NoError(t, err) {
+				return
+			}
+			if assert.NotNil(t, vol.Iops) {
+				assert.Equal(t, tc.wantIops, *vol.Iops)
+			}
+			assert.Equal(t, tc.wantBandwidth, vol.Bandwidth)
 		})
 	}
 }
@@ -1006,6 +1209,116 @@ func TestGetAccountID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			result := getAccountID(tc.input)
 			assert.Equal(t, tc.expected, result)
+		})
+	}
+}
+
+func TestGetModifyVolumeParameters(t *testing.T) {
+	testCases := []struct {
+		name      string
+		params    map[string]string
+		expReq    *provider.ModifyVolumeRequest
+		expErrMsg string
+	}{
+		{
+			name:   "iops only",
+			params: map[string]string{IOPS: "3000"},
+			expReq: &provider.ModifyVolumeRequest{VolumeID: "vol-1", VolumePerformance: provider.VolumePerformance{Iops: 3000}},
+		},
+		{
+			name:   "throughput only",
+			params: map[string]string{Throughput: "2000"},
+			expReq: &provider.ModifyVolumeRequest{VolumeID: "vol-1", VolumePerformance: provider.VolumePerformance{Bandwidth: 2000}},
+		},
+		{
+			name:      "bandwidth rejected as unsupported parameter",
+			params:    map[string]string{"bandwidth": "2000"},
+			expErrMsg: "bandwidth",
+		},
+		{
+			name:   "iops and throughput with whitespace",
+			params: map[string]string{IOPS: " 4000 ", Throughput: " 2500 "},
+			expReq: &provider.ModifyVolumeRequest{VolumeID: "vol-1", VolumePerformance: provider.VolumePerformance{Iops: 4000, Bandwidth: 2500}},
+		},
+		{
+			name:      "unsupported parameter",
+			params:    map[string]string{"unknown": "1"},
+			expErrMsg: "unknown",
+		},
+		{
+			name:      "non-numeric iops",
+			params:    map[string]string{IOPS: "abc"},
+			expErrMsg: "invalid value",
+		},
+		{
+			name:      "non-numeric throughput",
+			params:    map[string]string{Throughput: "abc"},
+			expErrMsg: "invalid value",
+		},
+		{
+			name:      "zero iops",
+			params:    map[string]string{IOPS: "0"},
+			expErrMsg: "must be greater than 0",
+		},
+		{
+			name:      "negative throughput",
+			params:    map[string]string{Throughput: "-5"},
+			expErrMsg: "must be greater than 0",
+		},
+		{
+			name:      "throughput overflows int32",
+			params:    map[string]string{Throughput: "99999999999"},
+			expErrMsg: "invalid value",
+		},
+		{
+			name:      "empty values",
+			params:    map[string]string{IOPS: "  ", Throughput: ""},
+			expErrMsg: "must contain at least parameter",
+		},
+	}
+
+	logger, teardown := cloudProvider.GetTestLogger(t)
+	defer teardown()
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := getModifyVolumeParameters(logger, "vol-1", SDPProfile, tc.params)
+			if tc.expErrMsg != "" {
+				assert.Nil(t, req)
+				if assert.Error(t, err) {
+					assert.Contains(t, err.Error(), tc.expErrMsg)
+				}
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expReq, req)
+		})
+	}
+}
+
+func TestValidateVACParams(t *testing.T) {
+	testCases := []struct {
+		name      string
+		profile   string
+		params    map[string]string
+		expErrMsg string
+	}{
+		{name: "sdp iops and throughput", profile: SDPProfile, params: map[string]string{IOPS: "3000", Throughput: "1000"}},
+		{name: "sdp bandwidth rejected", profile: SDPProfile, params: map[string]string{"bandwidth": "1000"}, expErrMsg: "parameter 'bandwidth' is not supported"},
+		{name: "custom profile rejected", profile: CustomProfile, params: map[string]string{IOPS: "3000"}, expErrMsg: "supported only for sdp profile"},
+		{name: "tier profile rejected", profile: "5iops-tier", params: map[string]string{IOPS: "3000"}, expErrMsg: "supported only for sdp profile"},
+		{name: "empty profile rejected", profile: "", params: map[string]string{IOPS: "3000"}, expErrMsg: "supported only for sdp profile"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateVACParams(tc.profile, tc.params)
+			if tc.expErrMsg == "" {
+				assert.NoError(t, err)
+				return
+			}
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), tc.expErrMsg)
+			}
 		})
 	}
 }
