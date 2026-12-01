@@ -1,10 +1,7 @@
 # ubuntu:24.04 (Noble) is required for BMS NVMe-oF/TCP support.
-# nvme-cli 2.9 ships in the Ubuntu 24.04 default apt repo, satisfying the
-# >=2.16 requirement for `nvme connect --tls-key`.
-#
-# Note: ktls-utils (tlshd) is a BMS node OS prerequisite — like iscsid for
-# iSCSI — and is NOT installed in this container image.  It must be present
-# on the BMS worker node OS before scheduling any BMS workloads.
+# nvme-cli 2.9 ships in the Ubuntu 24.04 default apt repo.
+# ktls-utils (tlshd) is installed in the image — it must be running inside
+# the container for nvme connect --tls to complete the TLS 1.3 handshake.
 FROM ubuntu:24.04
 
 # Default values
@@ -42,9 +39,13 @@ RUN apt-get update && \
         xfsprogs \
         # NFS support
         nfs-common \
-        # BMS NVMe-oF/TCP: nvme-cli provides `nvme connect --tls-key`
-        # Ubuntu 24.04 ships 2.9 which satisfies the >=2.16 requirement
-        nvme-cli && \
+        # BMS NVMe-oF/TCP: nvme-cli provides nvme connect/disconnect/check-tls-key
+        nvme-cli \
+        # BMS NVMe-oF/TCP: ktls-utils provides tlshd which performs the TLS 1.3
+        # handshake when the kernel NVMe/TCP driver requests it via upcall.
+        # Must run inside the container (not rely on host tlshd) because the
+        # container has its own network/IPC namespace.
+        ktls-utils && \
     # Security updates
     apt-get upgrade -y && \
     # Cleanup to reduce image size
@@ -70,8 +71,9 @@ RUN echo "Verifying required CSI driver dependencies..." && \
     command -v mkfs.xfs >/dev/null 2>&1 || MISSING_COMMANDS="$MISSING_COMMANDS mkfs.xfs" && \
     command -v xfs_repair >/dev/null 2>&1 || MISSING_COMMANDS="$MISSING_COMMANDS xfs_repair" && \
     command -v xfs_growfs >/dev/null 2>&1 || MISSING_COMMANDS="$MISSING_COMMANDS xfs_growfs" && \
-    # Check BMS NVMe-oF/TCP command
+    # Check BMS NVMe-oF/TCP commands
     command -v nvme >/dev/null 2>&1 || MISSING_COMMANDS="$MISSING_COMMANDS nvme" && \
+    command -v tlshd >/dev/null 2>&1 || MISSING_COMMANDS="$MISSING_COMMANDS tlshd" && \
     # Fail build if any commands are missing
     if [ -n "$MISSING_COMMANDS" ]; then \
         echo "ERROR: Required commands are missing:$MISSING_COMMANDS" && \
@@ -84,6 +86,18 @@ RUN echo "Verifying required CSI driver dependencies..." && \
 RUN mkdir -p /home/ibm-csi-drivers/
 ADD ibm-vpc-block-csi-driver /home/ibm-csi-drivers
 RUN chmod +x /home/ibm-csi-drivers/ibm-vpc-block-csi-driver
+
+# Entrypoint: on BMS-capable node containers (root + /dev/nvme-fabrics present)
+# start tlshd in the background so the kernel NVMe/TCP TLS upcall is serviced,
+# then exec the CSI driver. Controller / non-root containers skip tlshd.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'if [ "$(id -u)" = "0" ] && [ -e /dev/nvme-fabrics ] && command -v tlshd >/dev/null 2>&1; then' \
+    '  tlshd -s >/var/log/tlshd.log 2>&1 &' \
+    'fi' \
+    'exec /home/ibm-csi-drivers/ibm-vpc-block-csi-driver "$@"' \
+    > /home/ibm-csi-drivers/entrypoint.sh && \
+    chmod +x /home/ibm-csi-drivers/entrypoint.sh
 USER 2121:2121
 
-ENTRYPOINT ["/home/ibm-csi-drivers/ibm-vpc-block-csi-driver"]
+ENTRYPOINT ["/home/ibm-csi-drivers/entrypoint.sh"]

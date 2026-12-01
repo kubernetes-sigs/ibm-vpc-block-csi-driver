@@ -35,11 +35,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1" // #nosec G505 — VPC BMS uses SHA-1 for RSA-OAEP per IBM API spec
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"hash"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,13 +138,17 @@ func decryptBMSSecret(privKeyPEM []byte, cipherB64 string) (string, error) {
 		return "", fmt.Errorf("decryptBMSSecret: failed to base64-decode ciphertext: %w", err) // pragma: allowlist secret
 	}
 
-	// RSA-OAEP decrypt with SHA-256 (must match the encryption scheme used by the
-	// VPC API / controller — VPC encrypts PSKs using RSA-OAEP + SHA-256).
-	plaintext, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, privKey, cipherBytes, nil)
-	if err != nil {
-		return "", fmt.Errorf("decryptBMSSecret: RSA-OAEP decrypt failed: %w", err) // pragma: allowlist secret
+	// VPC BMS encrypted_secret uses RSA-OAEP. Try SHA-1 first (VPC default per
+	// IBM API spec), then SHA-256 as fallback for forward compatibility.
+	// #nosec G401 — SHA-1 is required by the VPC BMS API spec for PSK encryption.
+	hashFuncs := []hash.Hash{sha1.New(), sha256.New()} // #nosec G401
+	for _, h := range hashFuncs {
+		plaintext, decErr := rsa.DecryptOAEP(h, rand.Reader, privKey, cipherBytes, nil)
+		if decErr == nil {
+			return string(plaintext), nil
+		}
 	}
-	return string(plaintext), nil
+	return "", fmt.Errorf("decryptBMSSecret: RSA-OAEP decrypt failed with both SHA-1 and SHA-256 — key mismatch or wrong ciphertext") // pragma: allowlist secret
 }
 
 // ─── NVMe-oF helpers ─────────────────────────────────────────────────────────

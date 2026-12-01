@@ -122,6 +122,10 @@ spec:
               mountPath: /csi
             - name: device-dir
               mountPath: /dev
+              # HostToContainer propagation ensures /dev/nvme-fabrics and new
+              # NVMe block devices created after pod start are visible inside
+              # the container — required for nvme connect on BMS nodes.
+              mountPropagation: "HostToContainer"
             - name: etcudevpath
               mountPath: /etc/udev
             - name: runudevpath
